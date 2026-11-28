@@ -1,0 +1,352 @@
+# Canh "thanh khoản nén" Bitcoin - bản miễn phí, không cần Claude.
+#
+# Cách dùng:
+#   1. Đặt file này tại .github/workflows/canh-nen-btc.yml trong kho GitHub của bạn
+#      (kho công khai hay riêng tư đều được; token không nằm trong file này).
+#   2. Thêm 2 secret ở Settings > Secrets and variables > Actions:
+#        TELEGRAM_BOT_TOKEN  (token do @BotFather cấp)
+#        TELEGRAM_CHAT_ID    (chạy thử một lần, bot sẽ tự nhắn chat ID cho bạn)
+#   3. Tab Actions > "Canh thanh khoản nén BTC" > Run workflow để chạy thử.
+#
+# Mỗi ngày lúc 08:47 giờ Việt Nam, workflow lấy nến ngày BTC-USD của Coinbase và chỉ nhắn
+# Telegram khi cổng nén đạt: khối lượng 7 ngày <= 85% trung vị 60 ngày, vùng 14 ngày rộng <= 9%,
+# giá 7 ngày trong khoảng +-6%. Nhắc mỗi ngày trong 3 ngày đầu của một đợt, sau đó mỗi thứ Hai.
+#
+# Ở kho công khai, GitHub tự tắt lịch chạy nếu kho không có hoạt động trong 60 ngày. Vì vậy
+# bước thứ hai tự tạo một commit nhỏ (file .giu-lich-chay) mỗi khi commit gần nhất đã cũ hơn 30 ngày.
+name: Canh thanh khoản nén BTC
+
+on:
+  schedule:
+    - cron: "47 1 * * *"   # 01:47 UTC = 08:47 giờ Việt Nam, mỗi ngày
+  workflow_dispatch:
+    inputs:
+      che_do:
+        description: "thu = gửi tin thử ngay; lich = chạy như lịch hằng ngày"
+        type: choice
+        default: thu
+        options:
+          - thu
+          - lich
+
+permissions:
+  contents: write   # chỉ dùng cho commit nhỏ giữ lịch chạy ở bước thứ hai
+
+jobs:
+  canh:
+    name: Kiểm tra cổng nén
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      CHE_DO: ${{ github.event.inputs.che_do || 'lich' }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Tính cổng nén và nhắn Telegram
+        run: |
+          cat > canh_nen.py <<'PYEOF'
+          """Canh "thanh khoản nén" Bitcoin - bản miễn phí, không cần Claude.
+
+          Mỗi lần chạy: lấy nến ngày BTC-USD của Coinbase, tính cổng nén (khối lượng thấp
+          và biên độ hẹp) rồi nhắn Telegram khi cổng đạt. Chỉ dùng thư viện chuẩn của Python.
+          """
+          import datetime as dt
+          import json
+          import os
+          import statistics as st
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          COINBASE = os.environ.get(
+              "CANH_NEN_COINBASE_URL",
+              "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400")
+          OKX = os.environ.get(
+              "CANH_NEN_OKX_URL",
+              "https://www.okx.com/api/v5/market/candles?instId=BTC-USDT-SWAP&bar=1Dutc&limit=100")
+          TELEGRAM = os.environ.get("CANH_NEN_TELEGRAM_URL", "https://api.telegram.org")
+
+          # Ngưỡng của cổng nén (đã chạy thử trên nến ngày Coinbase tháng 5-11/2026)
+          VR_MAX = 0.85    # khối lượng trung bình 7 ngày / trung vị 60 ngày trước đó
+          R14_MAX = 0.09   # (đỉnh - đáy của 14 ngày) / giá đóng cửa gần nhất
+          CHG7_MAX = 0.06  # |thay đổi giá đóng cửa sau 7 ngày|
+          NGAY_DAU = 3     # nhắc mỗi ngày trong 3 ngày đầu của một đợt, sau đó mỗi thứ Hai
+          UTC = dt.timezone.utc
+
+
+          def bay_gio():
+              gia_lap = os.environ.get("CANH_NEN_NOW")  # chỉ dùng khi chạy thử
+              if gia_lap:
+                  return dt.datetime.fromisoformat(gia_lap).replace(tzinfo=UTC)
+              return dt.datetime.now(UTC)
+
+
+          def ngay(ts):
+              return dt.datetime.fromtimestamp(ts, UTC).date()
+
+
+          def lay_json(url, ten, du_lieu=None, so_lan=3):
+              """Gọi một địa chỉ trả JSON; thử lại khi mạng chập chờn. Không in địa chỉ ra log."""
+              loi = None
+              for lan in range(so_lan):
+                  try:
+                      req = urllib.request.Request(url, data=du_lieu, headers={
+                          "User-Agent": "canh-nen-btc/1.0", "Accept": "application/json"})
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          return json.load(r)
+                  except urllib.error.HTTPError as e:
+                      loi = "HTTP %s" % e.code
+                      if 400 <= e.code < 500 and e.code != 429:
+                          break
+                  except Exception as e:  # lỗi mạng, hết giờ, JSON hỏng
+                      loi = type(e).__name__
+                  if lan + 1 < so_lan:
+                      time.sleep(5 * (lan + 1))
+              raise RuntimeError("không gọi được %s (%s)" % (ten, loi))
+
+
+          def lay_nen():
+              tep = os.environ.get("CANH_NEN_FILE")  # chỉ dùng khi chạy thử
+              if tep:
+                  with open(tep, encoding="utf-8") as f:
+                      tho = json.load(f)
+              else:
+                  tho = lay_json(COINBASE, "Coinbase")
+              hom_nay = bay_gio().date()
+              # Mỗi nến: [time, low, high, open, close, volume]; bỏ nến của ngày chưa đóng
+              nen = sorted([float(x) for x in r[:6]] for r in tho)
+              nen = [r for r in nen if ngay(r[0]) < hom_nay and r[5] > 0]
+              if len(nen) < 40:
+                  raise RuntimeError("Coinbase chỉ trả %d nến ngày, cần ít nhất 40" % len(nen))
+              if (hom_nay - ngay(nen[-1][0])).days > 2:
+                  raise RuntimeError("nến Coinbase mới nhất là %s, quá cũ" % ngay(nen[-1][0]))
+              return nen
+
+
+          def tinh(nen):
+              L = [r[1] for r in nen]
+              H = [r[2] for r in nen]
+              C = [r[4] for r in nen]
+              V = [r[5] for r in nen]
+              n = len(nen)
+              B = min(60, n - 7)
+
+              def m(i):
+                  vr = st.mean(V[i - 7:i]) / st.median(V[i - 7 - B:i - 7])
+                  r14 = (max(H[i - 14:i]) - min(L[i - 14:i])) / C[i - 1]
+                  return vr, r14, C[i - 1] / C[i - 8] - 1
+
+              def dat(i):
+                  vr, r14, chg7 = m(i)
+                  return vr <= VR_MAX and r14 <= R14_MAX and abs(chg7) <= CHG7_MAX
+
+              vr, r14, chg7 = m(n)
+              chuoi, i = 0, n
+              while i >= 7 + B and dat(i):
+                  chuoi += 1
+                  i -= 1
+              return {
+                  "vr": vr, "r14": r14, "chg7": chg7, "dat": dat(n),
+                  "manh": vr <= 0.70 or r14 <= 0.06,
+                  "chuoi": chuoi, "chuoi_toi_da": n - 6 - B,
+                  "gia": C[-1], "cao": max(H[n - 14:n]), "thap": min(L[n - 14:n]),
+                  "ngay_cuoi": ngay(nen[-1][0]),
+              }
+
+
+          def kl_phai_sinh():
+              """Khối lượng perp BTC-USDT trên OKX: 7 ngày / trung vị 60 ngày. Tham khảo, không bắt buộc."""
+              try:
+                  tep = os.environ.get("CANH_NEN_OKX_FILE")
+                  if tep:
+                      with open(tep, encoding="utf-8") as f:
+                          tho = json.load(f)
+                  elif os.environ.get("CANH_NEN_FILE"):
+                      return None
+                  else:
+                      tho = lay_json(OKX, "OKX", so_lan=1)
+                  hom_nay = bay_gio().date()
+                  d = sorted((int(r[0]) // 1000, float(r[7])) for r in tho["data"])
+                  d = [x for x in d if ngay(x[0]) < hom_nay and x[1] > 0]
+                  if len(d) < 40 or (hom_nay - ngay(d[-1][0])).days > 2:
+                      return None
+                  v = [x[1] for x in d]
+                  B = min(60, len(v) - 7)
+                  return st.mean(v[-7:]) / st.median(v[-7 - B:-7])
+              except Exception:
+                  return None
+
+
+          def telegram(phuong_thuc, **tham_so):
+              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              url = "%s/bot%s/%s" % (TELEGRAM, token, phuong_thuc)
+              try:
+                  kq = lay_json(url, "Telegram", du_lieu=urllib.parse.urlencode(tham_so).encode())
+              except RuntimeError as e:
+                  goi_y = ""
+                  if "HTTP 401" in str(e) or "HTTP 404" in str(e):
+                      goi_y = " - token của bot sai, hãy kiểm tra secret TELEGRAM_BOT_TOKEN"
+                  elif "HTTP 400" in str(e) or "HTTP 403" in str(e):
+                      goi_y = " - chat ID sai, hoặc bạn chưa bấm Start trong bot"
+                  raise RuntimeError(str(e) + goi_y)
+              if not kq.get("ok"):
+                  raise RuntimeError("Telegram từ chối: %s" % kq.get("description"))
+              return kq["result"]
+
+
+          def tim_chat_id():
+              """Tìm chat riêng gần nhất đã nhắn cho bot (chỉ dùng khi chạy thử, lúc chưa cài chat ID)."""
+              for u in reversed(telegram("getUpdates")):
+                  chat = (u.get("message") or {}).get("chat") or {}
+                  if chat.get("type") == "private":
+                      return str(chat["id"])
+              return None
+
+
+          def so(x):
+              return "{:,}".format(round(x)).replace(",", ".")
+
+
+          def pt(x, dau=False):
+              s = ("%+.1f" if dau else "%.1f") % (x * 100)
+              return s.replace(".", ",").replace("-", "\u2212") + "%"
+
+
+          def soan_tin(k, fvr, hom_nay_vn, thu):
+              ngay_vn = hom_nay_vn.strftime("%d/%m/%Y")
+              du_lieu_den = k["ngay_cuoi"].strftime("%d/%m")
+              dau = "[Chạy thử] " if thu else ""
+              dong_ps = ""
+              if fvr is not None:
+                  dong_ps = "\n\u2022 Khối lượng phái sinh 7 ngày (perp OKX, tham khảo) = %.0f%% mức nền" % (fvr * 100)
+
+              if not k["dat"]:
+                  return [(
+                      "%sBộ canh thanh khoản nén BTC đang hoạt động.\n"
+                      "%s \u00b7 nến ngày Coinbase đến %s\n\n"
+                      "\u2022 Hôm nay: KHÔNG nén\n"
+                      "\u2022 Khối lượng giao ngay 7 ngày = %.0f%% mức nền 60 ngày (cần \u2264 85%%)\n"
+                      "\u2022 Vùng 14 ngày rộng %s (cần \u2264 9%%); giá 7 ngày %s (cần trong \u00b16%%)%s\n\n"
+                      "Lịch chạy: 08:47 mỗi ngày. Tin thật chỉ gửi khi cổng nén đạt."
+                  ) % (dau, ngay_vn, du_lieu_den, k["vr"] * 100, pt(k["r14"]), pt(k["chg7"], True), dong_ps)]
+
+              muc = "mạnh, giống 17/08/2026" if k["manh"] else "vừa"
+              thu_tu = "%s%d" % ("\u2265 " if k["chuoi"] >= k["chuoi_toi_da"] else "", k["chuoi"])
+              canh_bao = (
+                  "%s\U0001F514 BTC: thanh khoản nén \u2014 lớp thị trường ĐẠT (mức %s), ngày thứ %s\n"
+                  "%s \u00b7 nến ngày Coinbase đến %s\n\n"
+                  "\u2022 Giá %s USD; vùng 14 ngày %s\u2013%s (rộng %s); 7 ngày %s\n"
+                  "\u2022 Khối lượng giao ngay 7 ngày = %.0f%% mức nền 60 ngày (ngưỡng \u2264 85%%; mốc 17/08/2026: 69%%)%s\n\n"
+                  "Chưa kiểm: thanh lý, funding/OI, ETF, ví nhỏ lẻ và ví lớn.\n"
+                  "\u2192 Dán nguyên tin nhắn kế tiếp vào Claude để kiểm phần này.\n\n"
+                  "Tín hiệu nén không cho biết hướng bung. Không phải khuyến nghị mua bán."
+              ) % (dau, muc, thu_tu, ngay_vn, du_lieu_den, so(k["gia"]), so(k["thap"]), so(k["cao"]),
+                   pt(k["r14"]), pt(k["chg7"], True), k["vr"] * 100, dong_ps)
+
+              cau_lenh = (
+                  "Hôm nay %s, bộ lọc của tôi báo Bitcoin đang ở trạng thái \"thanh khoản nén\" về giá và khối lượng: "
+                  "giá %s USD; vùng 14 ngày %s\u2013%s (rộng %s); giá 7 ngày %s; khối lượng giao ngay 7 ngày trên Coinbase "
+                  "bằng %.0f%% trung vị 60 ngày; trạng thái đã kéo dài %s ngày. Mốc đối chiếu: sáng 17/08/2026 các số này là "
+                  "69%%, 5,1%% và \u22123,1%%, rồi giá bung lên ngày 19\u201320/08/2026.\n\n"
+                  "Hãy tìm trên web, chỉ dùng dữ liệu không quá 10 ngày tuổi, ghi nguồn và ngày của từng số, rồi trả lời ngắn gọn bằng tiếng Việt:\n"
+                  "1. Thanh lý phái sinh 24h của BTC và của toàn thị trường (CoinGlass), funding và open interest của BTC: đòn bẩy đang nguội hay nóng?\n"
+                  "2. Dòng tiền ròng của các quỹ ETF Bitcoin giao ngay ở Mỹ trong 5 phiên gần nhất.\n"
+                  "3. Ví nhỏ lẻ (dưới 1 BTC, nhất là dưới 0,1 BTC) đang rút, đứng ngoài hay mua ròng? (Glassnode, Santiment, CryptoQuant)\n"
+                  "4. Ví lớn (từ 1.000 BTC, và trên 10.000 BTC nếu có số) đang gom, giữ vững hay phân phối?\n"
+                  "5. Sự kiện nào trong 7 ngày tới có thể là chất xúc tác?\n\n"
+                  "Kết luận đúng một trong ba:\n"
+                  "(a) NÉN ĐỂ GOM: nhỏ lẻ rút hoặc đứng ngoài, ví lớn giữ hoặc gom, không có dấu hiệu xả.\n"
+                  "(b) CHƯA XÁC NHẬN: thiếu dữ liệu ví mới; nói rõ đang thiếu gì.\n"
+                  "(c) KHÔNG PHẢI NÉN ĐỂ GOM: ETF rút ròng trên 1 tỷ USD trong 5 phiên hoặc trên 500 triệu USD trong một phiên; "
+                  "hoặc thanh lý toàn thị trường trên 500 triệu USD trong 24h; hoặc ví lớn đang phân phối; hoặc nhỏ lẻ đang mua ròng.\n\n"
+                  "Không bịa số; số nào không tìm được thì ghi \"thiếu\". Không đưa khuyến nghị mua bán; tín hiệu nén không cho biết hướng bung."
+              ) % (ngay_vn, so(k["gia"]), so(k["thap"]), so(k["cao"]), pt(k["r14"]), pt(k["chg7"], True),
+                   k["vr"] * 100, thu_tu)
+              return [canh_bao, cau_lenh]
+
+
+          def main():
+              thu = os.environ.get("CHE_DO", "lich").strip() == "thu"
+              kho = os.environ.get("DRY_RUN") == "1"  # chỉ in ra log, không gửi
+              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              ghi_chu = ""
+
+              if not kho:
+                  if not token:
+                      sys.exit("LỖI: chưa cài secret TELEGRAM_BOT_TOKEN (Settings > Secrets and variables > Actions).")
+                  if not chat_id:
+                      if not thu:
+                          sys.exit("LỖI: chưa cài secret TELEGRAM_CHAT_ID. Chạy tay ở chế độ 'thu' để bot tự báo chat ID.")
+                      try:
+                          chat_id = tim_chat_id()
+                      except Exception as e:
+                          sys.exit("LỖI: %s" % e)
+                      if not chat_id:
+                          sys.exit("LỖI: chưa có TELEGRAM_CHAT_ID và bot chưa nhận tin nào. "
+                                   "Mở bot trong Telegram, bấm Start (hoặc gửi một tin bất kỳ), rồi chạy thử lại.")
+                      ghi_chu = ("\n\nChat ID của bạn: %s\n\u2192 Lưu số này vào secret TELEGRAM_CHAT_ID "
+                                 "để nhận tin hằng ngày.") % chat_id
+
+              def gui(cac_tin):
+                  for t in cac_tin:
+                      if kho:
+                          print("----- TIN NHẮN -----\n" + t)
+                      else:
+                          telegram("sendMessage", chat_id=chat_id, text=t, disable_web_page_preview="true")
+
+              try:
+                  k = tinh(lay_nen())
+              except Exception as e:
+                  print("LỖI: %s" % e)
+                  try:
+                      gui(["\u26A0\uFE0F Bộ canh thanh khoản nén BTC gặp lỗi: %s. Hôm nay chưa kiểm tra được." % e])
+                  except Exception as e2:
+                      print("Không gửi được tin báo lỗi: %s" % e2)
+                  sys.exit(1)
+
+              fvr = kl_phai_sinh()
+              hom_nay_vn = bay_gio() + dt.timedelta(hours=7)
+              thu_hai = hom_nay_vn.weekday() == 0
+              nhac = k["dat"] and (k["chuoi"] <= NGAY_DAU or thu_hai)
+
+              print("%s | cổng nén: %s | VR %.2f | R14 %.1f%% | chg7 %+.1f%% | chuỗi %d | OKX %s | %s" % (
+                  hom_nay_vn.strftime("%d/%m/%Y"), "ĐẠT" if k["dat"] else "không", k["vr"], k["r14"] * 100,
+                  k["chg7"] * 100, k["chuoi"], "thiếu" if fvr is None else "%.2f" % fvr,
+                  "GỬI TIN" if (nhac or thu) else (
+                      "đang nén, đã nhắc đầu chuỗi, nhắc lại vào thứ Hai" if k["dat"] else "không gửi")))
+
+              if nhac or thu:
+                  cac_tin = soan_tin(k, fvr, hom_nay_vn, thu)
+                  cac_tin[0] += ghi_chu
+                  try:
+                      gui(cac_tin)
+                  except Exception as e:
+                      sys.exit("LỖI: không gửi được tin Telegram: %s" % e)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python3 canh_nen.py
+
+      - name: Giữ lịch chạy không bị GitHub tắt
+        if: ${{ always() && github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --quiet --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" kho
+          cd kho
+          tuoi=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          echo "Commit gần nhất cách đây ${tuoi} ngày."
+          if [ "$tuoi" -ge 30 ]; then
+            date -u +%Y-%m-%d > .giu-lich-chay
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .giu-lich-chay
+            git commit --quiet -m "Giữ lịch chạy hoạt động"
+            git push --quiet
+          fi
