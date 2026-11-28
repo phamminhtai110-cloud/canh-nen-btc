@@ -44,6 +44,11 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - name: Tính cổng nén và nhắn Telegram
+        env:
+          # Truyền mọi secret/variable của kho để script tự nhận ra token dù bị đặt sai tên.
+          # GitHub che giá trị của secret trong log.
+          CANH_NEN_SECRETS: ${{ toJSON(secrets) }}
+          CANH_NEN_VARS: ${{ toJSON(vars) }}
         run: |
           cat > canh_nen.py <<'PYEOF'
           """Canh "thanh khoản nén" Bitcoin - bản miễn phí, không cần Claude.
@@ -54,6 +59,7 @@ jobs:
           import datetime as dt
           import json
           import os
+          import re
           import statistics as st
           import sys
           import time
@@ -268,16 +274,57 @@ jobs:
               return [canh_bao, cau_lenh]
 
 
+          MAU_TOKEN = r"\d{6,}:[A-Za-z0-9_-]{25,}"
+
+
+          def doc_kho():
+              """Mọi secret và variable của kho (workflow truyền vào dạng JSON), phòng khi đặt sai tên."""
+              ds = {}
+              for nguon in ("CANH_NEN_SECRETS", "CANH_NEN_VARS"):
+                  try:
+                      for ten, gia_tri in (json.loads(os.environ.get(nguon) or "{}") or {}).items():
+                          if ten.lower() != "github_token":
+                              ds[ten] = str(gia_tri)
+                  except Exception:
+                      pass
+              return ds
+
+
+          def tim_token(ds):
+              """Token của bot: ưu tiên secret TELEGRAM_BOT_TOKEN, nếu không thì bất kỳ giá trị nào có dạng token."""
+              dung_ten = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              for v in [dung_ten] + list(ds.values()):
+                  m = re.search(MAU_TOKEN, v or "")
+                  if m:
+                      return m.group(0)
+              return dung_ten  # đặt đúng tên nhưng dạng khác thường: cứ dùng nguyên văn
+
+
+          def tim_chat(ds):
+              """Chat ID: ưu tiên secret TELEGRAM_CHAT_ID, nếu không thì giá trị nào chỉ gồm chữ số."""
+              m = re.search(r"-?\d{5,}", os.environ.get("TELEGRAM_CHAT_ID", "") or "")
+              if m:
+                  return m.group(0)
+              for v in ds.values():
+                  if not re.search(MAU_TOKEN, v) and re.fullmatch(r"\s*-?\d{5,}\s*", v):
+                      return v.strip()
+              return ""
+
+
           def main():
               thu = os.environ.get("CHE_DO", "lich").strip() == "thu"
               kho = os.environ.get("DRY_RUN") == "1"  # chỉ in ra log, không gửi
-              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-              chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              ds = doc_kho()
+              token = tim_token(ds)
+              chat_id = tim_chat(ds)
+              os.environ["TELEGRAM_BOT_TOKEN"] = token
               ghi_chu = ""
 
               if not kho:
+                  print("Secret/variable đang có trong kho: %s" % (", ".join(sorted(ds)) or "(chưa có cái nào)"))
                   if not token:
-                      sys.exit("LỖI: chưa cài secret TELEGRAM_BOT_TOKEN (Settings > Secrets and variables > Actions).")
+                      sys.exit("LỖI: chưa tìm thấy token của bot trong secret nào của kho. Thêm secret TELEGRAM_BOT_TOKEN "
+                               "ở Settings > Secrets and variables > Actions > New repository secret.")
                   if not chat_id:
                       if not thu:
                           sys.exit("LỖI: chưa cài secret TELEGRAM_CHAT_ID. Chạy tay ở chế độ 'thu' để bot tự báo chat ID.")
